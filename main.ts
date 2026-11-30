@@ -1,5 +1,91 @@
 const fs = process.getBuiltinModule('node:fs');
 
+// Module-level reusable buffers & L1/L2/L3-resident tables
+let slabBuf = Buffer.allocUnsafeSlow(65536);
+
+// Tier 1: Direct counters for 1-letter (0..25) and 2-letter (26..701) words (2.8 KiB, L1-resident)
+const c12 = new Int32Array(702);
+const used12 = new Int32Array(702);
+
+// Tier 2: 3..6 letter words packed as exact 30-bit Smi key0 in interleaved [key0, count] slots
+let sCap = 524288;
+let sMask = sCap - 1;
+let sMask2 = (sCap << 1) - 2;
+let sMaxLoad = (sCap * 3) >>> 2;
+let sTable = new Int32Array(sCap << 1);
+let sUsed = new Int32Array(sMaxLoad + 2);
+
+// Tier 3: 7..12 letter words packed as exact (key0, key1) 30-bit Smi pair in [key0, key1, count, 0] slots
+let mCap = 262144;
+let mMask = mCap - 1;
+let mMask4 = (mCap << 2) - 4;
+let mMaxLoad = (mCap * 3) >>> 2;
+let mTable = new Int32Array(mCap << 2);
+let mUsed = new Int32Array(mMaxLoad + 2);
+
+// Tier 4: 13..1000 letter words
+let lCap = 16384;
+let lMask = lCap - 1;
+let lMaxLoad = (lCap * 3) >>> 2;
+let lTable = new Int32Array(lCap);
+let lTableHash = new Int32Array(lCap);
+let lUsedSlots = new Int32Array(lMaxLoad + 2);
+let lWordCap = 8192;
+let lCount = new Int32Array(lWordCap);
+let lKey0 = new Int32Array(lWordCap);
+let lKey1 = new Int32Array(lWordCap);
+let lOff = new Int32Array(lWordCap);
+let lLen = new Int32Array(lWordCap);
+let lHash = new Int32Array(lWordCap);
+
+function growShortTable() {
+  const oldTable = sTable;
+  sCap <<= 1;
+  sMask = sCap - 1;
+  sMask2 = (sCap << 1) - 2;
+  sMaxLoad = (sCap * 3) >>> 2;
+  sTable = new Int32Array(sCap << 1);
+  sUsed = new Int32Array(sMaxLoad + 2);
+  let n = 0;
+  for (let i = 0; i < oldTable.length; i += 2) {
+    const k = oldTable[i];
+    if (k !== 0) {
+      const h = Math.imul(k ^ (k >>> 15), -1640531527);
+      let s = ((h ^ (h >>> 14)) & sMask) << 1;
+      while (sTable[s] !== 0) s = (s + 2) & sMask2;
+      sTable[s] = k;
+      sTable[s + 1] = oldTable[i + 1];
+      sUsed[n++] = s;
+    }
+  }
+  return n;
+}
+
+function growMedTable() {
+  const oldTable = mTable;
+  mCap <<= 1;
+  mMask = mCap - 1;
+  mMask4 = (mCap << 2) - 4;
+  mMaxLoad = (mCap * 3) >>> 2;
+  mTable = new Int32Array(mCap << 2);
+  mUsed = new Int32Array(mMaxLoad + 2);
+  let n = 0;
+  for (let i = 0; i < oldTable.length; i += 4) {
+    const k0 = oldTable[i];
+    if (k0 !== 0) {
+      const k1 = oldTable[i + 1];
+      const h = Math.imul(k0 ^ Math.imul(k1, -1640531527), -2048144789);
+      let s = ((h ^ (h >>> 15)) & mMask) << 2;
+      while (mTable[s] !== 0) s = (s + 4) & mMask4;
+      mTable[s] = k0;
+      mTable[s + 1] = k1;
+      mTable[s + 2] = oldTable[i + 2];
+      mUsed[n++] = s;
+    }
+  }
+  return n;
+}
+
 function solveFile(inPath, outPath) {
   const fd = fs.openSync(inPath, 'r');
   const size = fs.fstatSync(fd).size;
@@ -9,7 +95,10 @@ function solveFile(inPath, outPath) {
     return;
   }
 
-  const buf = Buffer.allocUnsafeSlow(size + 8);
+  if (size + 16 > slabBuf.length) {
+    slabBuf = Buffer.allocUnsafeSlow(size + 64);
+  }
+  const buf = slabBuf;
   let got = 0;
   while (got < size) {
     const n = fs.readSync(fd, buf, got, size - got, got);
@@ -17,198 +106,243 @@ function solveFile(inPath, outPath) {
     got += n;
   }
   fs.closeSync(fd);
-  buf[got] = 0;
+  for (let z = 0; z < 16; z += 1) buf[got + z] = 0;
 
-  let cap = got < 4096 ? 256 : got < 131072 ? 8192 : 131072;
-  let mask = cap - 1;
-  let maxLoad = (cap * 3) >>> 2;
-  let table = new Int32Array(cap);
-  let tableHash = new Int32Array(cap);
-
-  let wordCap = got < 4096 ? 128 : got < 131072 ? 4096 : 65536;
-  let counts = new Int32Array(wordCap);
-  let offs = new Int32Array(wordCap);
-  let lens = new Int32Array(wordCap);
-  let be4 = new Uint32Array(wordCap);
-  let tail4 = new Uint32Array(wordCap);
-  let hashes = new Int32Array(wordCap);
-  let numWords = 0;
+  let n12 = 0;
+  let nShort = 0;
+  let nMed = 0;
+  let nLongSlots = 0;
+  let nLongWords = 0;
 
   let i = 0;
   while (i < got) {
-    let c = buf[i] | 32;
-    if (((c - 97) >>> 0) >= 26) {
+    const c0 = (buf[i] | 32) - 97;
+    if ((c0 >>> 0) >= 26) {
       i += 1;
       continue;
     }
 
-    const start = i;
-    let h = Math.imul(c, -1640531527);
-    let w0 = c << 24;
-    let w1 = 0;
-    i += 1;
-
-    c = buf[i] | 32;
-    if (((c - 97) >>> 0) < 26) {
-      h = Math.imul(h ^ c, 16777619);
-      w0 |= c << 16;
-      i += 1;
-
-      c = buf[i] | 32;
-      if (((c - 97) >>> 0) < 26) {
-        h = Math.imul(h ^ c, 16777619);
-        w0 |= c << 8;
-        i += 1;
-
-        c = buf[i] | 32;
-        if (((c - 97) >>> 0) < 26) {
-          h = Math.imul(h ^ c, 16777619);
-          w0 |= c;
-          i += 1;
-
-          c = buf[i] | 32;
-          if (((c - 97) >>> 0) < 26) {
-            h = Math.imul(h ^ c, 16777619);
-            w1 = c << 24;
-            i += 1;
-
-            c = buf[i] | 32;
-            if (((c - 97) >>> 0) < 26) {
-              h = Math.imul(h ^ c, 16777619);
-              w1 |= c << 16;
-              i += 1;
-
-              c = buf[i] | 32;
-              if (((c - 97) >>> 0) < 26) {
-                h = Math.imul(h ^ c, 16777619);
-                w1 |= c << 8;
-                i += 1;
-
-                c = buf[i] | 32;
-                if (((c - 97) >>> 0) < 26) {
-                  h = Math.imul(h ^ c, 16777619);
-                  w1 |= c;
-                  i += 1;
-
-                  while (((c = buf[i] | 32) - 97) >>> 0 < 26) {
-                    h = Math.imul(h ^ c, 16777619);
-                    i += 1;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
+    const c1 = (buf[i + 1] | 32) - 97;
+    if ((c1 >>> 0) >= 26) {
+      const v = c12[c0];
+      if (v === 0) used12[n12++] = c0;
+      c12[c0] = v + 1;
+      i += 2;
+      continue;
     }
 
-    const len = i - start;
-    h = Math.imul(h ^ (h >>> 15), -2048144789);
-    h = (h ^ (h >>> 13)) | 0;
-    const u0 = w0 >>> 0;
-    const u1 = len <= 8
-      ? (w1 >>> 0)
-      : (((buf[i - 4] | 32) << 24) | ((buf[i - 3] | 32) << 16) | ((buf[i - 2] | 32) << 8) | (buf[i - 1] | 32)) >>> 0;
+    const c2 = (buf[i + 2] | 32) - 97;
+    if ((c2 >>> 0) >= 26) {
+      const idx = 26 + c0 * 26 + c1;
+      const v = c12[idx];
+      if (v === 0) used12[n12++] = idx;
+      c12[idx] = v + 1;
+      i += 3;
+      continue;
+    }
 
-    let slot = h & mask;
-    for (;;) {
-      const id = table[slot];
-      if (id === 0) {
-        numWords += 1;
-        if (numWords >= wordCap) {
-          wordCap <<= 2;
-          const nc = new Int32Array(wordCap); nc.set(counts); counts = nc;
-          const no = new Int32Array(wordCap); no.set(offs); offs = no;
-          const nl = new Int32Array(wordCap); nl.set(lens); lens = nl;
-          const nb = new Uint32Array(wordCap); nb.set(be4); be4 = nb;
-          const nt = new Uint32Array(wordCap); nt.set(tail4); tail4 = nt;
-          const nh = new Int32Array(wordCap); nh.set(hashes); hashes = nh;
-        }
-        if (len > 8) {
-          for (let k = start; k < i; k += 1) buf[k] |= 32;
-        }
-        counts[numWords] = 1;
-        offs[numWords] = start;
-        lens[numWords] = len;
-        be4[numWords] = u0;
-        tail4[numWords] = u1;
-        hashes[numWords] = h;
-        table[slot] = numWords;
-        tableHash[slot] = h;
+    let key0 = ((c0 + 1) << 25) | ((c1 + 1) << 20) | ((c2 + 1) << 15);
+    const c3 = (buf[i + 3] | 32) - 97;
+    if ((c3 >>> 0) < 26) {
+      key0 |= (c3 + 1) << 10;
+      const c4 = (buf[i + 4] | 32) - 97;
+      if ((c4 >>> 0) < 26) {
+        key0 |= (c4 + 1) << 5;
+        const c5 = (buf[i + 5] | 32) - 97;
+        if ((c5 >>> 0) < 26) {
+          key0 |= (c5 + 1);
+          const c6 = (buf[i + 6] | 32) - 97;
+          if ((c6 >>> 0) < 26) {
+            let key1 = (c6 + 1) << 25;
+            const c7 = (buf[i + 7] | 32) - 97;
+            if ((c7 >>> 0) < 26) {
+              key1 |= (c7 + 1) << 20;
+              const c8 = (buf[i + 8] | 32) - 97;
+              if ((c8 >>> 0) < 26) {
+                key1 |= (c8 + 1) << 15;
+                const c9 = (buf[i + 9] | 32) - 97;
+                if ((c9 >>> 0) < 26) {
+                  key1 |= (c9 + 1) << 10;
+                  const c10 = (buf[i + 10] | 32) - 97;
+                  if ((c10 >>> 0) < 26) {
+                    key1 |= (c10 + 1) << 5;
+                    const c11 = (buf[i + 11] | 32) - 97;
+                    if ((c11 >>> 0) < 26) {
+                      key1 |= (c11 + 1);
+                      const c12b = (buf[i + 12] | 32) - 97;
+                      if ((c12b >>> 0) < 26) {
+                        const start = i;
+                        buf[i + 12] = c12b + 97;
+                        let p = i + 13;
+                        let h = Math.imul(key0 ^ Math.imul(key1, -1640531527), 16777619) ^ c12b;
+                        let cx = 0;
+                        while (((cx = (buf[p] | 32) - 97) >>> 0) < 26) {
+                          buf[p] = cx + 97;
+                          h = Math.imul(h ^ cx, 16777619);
+                          p += 1;
+                        }
+                        const len = p - start;
+                        i = p + 1;
+                        h = Math.imul(h ^ (h >>> 15) ^ len, -2048144789);
+                        h = (h ^ (h >>> 13)) | 0;
 
-        if (numWords >= maxLoad) {
-          cap <<= 2;
-          mask = cap - 1;
-          maxLoad = (cap * 3) >>> 2;
-          table = new Int32Array(cap);
-          tableHash = new Int32Array(cap);
-          for (let wid = 1; wid <= numWords; wid += 1) {
-            const wh = hashes[wid];
-            let s = wh & mask;
-            while (table[s] !== 0) s = (s + 1) & mask;
-            table[s] = wid;
-            tableHash[s] = wh;
+                        let slot = h & lMask;
+                        for (;;) {
+                          const id = lTable[slot];
+                          if (id === 0) {
+                            nLongWords += 1;
+                            if (nLongWords >= lWordCap) {
+                              lWordCap <<= 1;
+                              const nc = new Int32Array(lWordCap); nc.set(lCount); lCount = nc;
+                              const nk0 = new Int32Array(lWordCap); nk0.set(lKey0); lKey0 = nk0;
+                              const nk1 = new Int32Array(lWordCap); nk1.set(lKey1); lKey1 = nk1;
+                              const no = new Int32Array(lWordCap); no.set(lOff); lOff = no;
+                              const nl = new Int32Array(lWordCap); nl.set(lLen); lLen = nl;
+                              const nh = new Int32Array(lWordCap); nh.set(lHash); lHash = nh;
+                            }
+                            lCount[nLongWords] = 1;
+                            lKey0[nLongWords] = key0;
+                            lKey1[nLongWords] = key1;
+                            lOff[nLongWords] = start;
+                            lLen[nLongWords] = len;
+                            lHash[nLongWords] = h;
+                            lTable[slot] = nLongWords;
+                            lTableHash[slot] = h;
+                            lUsedSlots[nLongSlots++] = slot;
+
+                            if (nLongWords >= lMaxLoad) {
+                              lCap <<= 1;
+                              lMask = lCap - 1;
+                              lMaxLoad = (lCap * 3) >>> 2;
+                              lTable = new Int32Array(lCap);
+                              lTableHash = new Int32Array(lCap);
+                              lUsedSlots = new Int32Array(lMaxLoad + 2);
+                              nLongSlots = 0;
+                              for (let wid = 1; wid <= nLongWords; wid += 1) {
+                                const wh = lHash[wid];
+                                let s = wh & lMask;
+                                while (lTable[s] !== 0) s = (s + 1) & lMask;
+                                lTable[s] = wid;
+                                lTableHash[s] = wh;
+                                lUsedSlots[nLongSlots++] = s;
+                              }
+                            }
+                            break;
+                          }
+                          if (lTableHash[slot] === h && lLen[id] === len && lKey0[id] === key0 && lKey1[id] === key1) {
+                            const off = lOff[id];
+                            if (buf[off + len - 1] === buf[p - 1] && buf[off + (len >>> 1)] === buf[start + (len >>> 1)]) {
+                              let eq = true;
+                              for (let k = 12; k < len; k += 1) {
+                                if (buf[off + k] !== buf[start + k]) {
+                                  eq = false;
+                                  break;
+                                }
+                              }
+                              if (eq) {
+                                lCount[id] += 1;
+                                break;
+                              }
+                            }
+                          }
+                          slot = (slot + 1) & lMask;
+                        }
+                        continue;
+                      } else {
+                        i += 13;
+                      }
+                    } else {
+                      i += 12;
+                    }
+                  } else {
+                    i += 11;
+                  }
+                } else {
+                  i += 10;
+                }
+              } else {
+                i += 9;
+              }
+            } else {
+              i += 8;
+            }
+            const mh = Math.imul(key0 ^ Math.imul(key1, -1640531527), -2048144789);
+            let ms = ((mh ^ (mh >>> 15)) & mMask) << 2;
+            for (;;) {
+              const mk0 = mTable[ms];
+              if (mk0 === key0 && mTable[ms + 1] === key1) {
+                mTable[ms + 2] += 1;
+                break;
+              }
+              if (mk0 === 0) {
+                mTable[ms] = key0;
+                mTable[ms + 1] = key1;
+                mTable[ms + 2] = 1;
+                mUsed[nMed++] = ms;
+                if (nMed >= mMaxLoad) nMed = growMedTable();
+                break;
+              }
+              ms = (ms + 4) & mMask4;
+            }
+            continue;
+          } else {
+            i += 7;
           }
+        } else {
+          i += 6;
         }
+      } else {
+        i += 5;
+      }
+    } else {
+      i += 4;
+    }
+
+    const sh = Math.imul(key0 ^ (key0 >>> 15), -1640531527);
+    let ss = ((sh ^ (sh >>> 14)) & sMask) << 1;
+    for (;;) {
+      const sk = sTable[ss];
+      if (sk === key0) {
+        sTable[ss + 1] += 1;
         break;
       }
-      if (tableHash[slot] === h && be4[id] === u0 && tail4[id] === u1 && lens[id] === len) {
-        if (len <= 8) {
-          counts[id] += 1;
-          break;
-        }
-        const off = offs[id];
-        let eq = true;
-        const lim = len - 4;
-        for (let k = 4; k < lim; k += 1) {
-          if (buf[off + k] !== (buf[start + k] | 32)) {
-            eq = false;
-            break;
-          }
-        }
-        if (eq) {
-          counts[id] += 1;
-          break;
-        }
+      if (sk === 0) {
+        sTable[ss] = key0;
+        sTable[ss + 1] = 1;
+        sUsed[nShort++] = ss;
+        if (nShort >= sMaxLoad) nShort = growShortTable();
+        break;
       }
-      slot = (slot + 1) & mask;
+      ss = (ss + 2) & sMask2;
     }
-    i += 1;
   }
 
-  if (numWords === 0) {
+  if (n12 === 0 && nShort === 0 && nMed === 0 && nLongWords === 0) {
     fs.writeFileSync(outPath, '');
     return;
   }
 
-  const ensureLower = (id) => {
-    const len = lens[id];
-    if (len <= 8) {
-      const off = offs[id];
-      for (let k = 0; k < len; k += 1) buf[off + k] |= 32;
-    }
-  };
+  const topCount = new Int32Array(10);
+  const topKey0 = new Int32Array(10);
+  const topKey1 = new Int32Array(10);
+  const topLongId = new Int32Array(10);
+  let topLen = 0;
 
-  const better = (a, b) => {
-    const ca = counts[a];
-    const cb = counts[b];
-    if (ca !== cb) return ca > cb;
-    const ba = be4[a];
-    const bb = be4[b];
-    if (ba !== bb) return ba < bb;
-    const la = lens[a];
-    const lb = lens[b];
-    if (la <= 8 && lb <= 8) {
-      const ta = tail4[a];
-      const tb = tail4[b];
-      return ta !== tb ? ta < tb : la < lb;
-    }
-    ensureLower(a);
-    ensureLower(b);
-    const oa = offs[a];
-    const ob = offs[b];
+  const isBetter = (cnt, k0, k1, lid, pos) => {
+    const pc = topCount[pos];
+    if (cnt !== pc) return cnt > pc;
+    const pk0 = topKey0[pos];
+    if (k0 !== pk0) return k0 < pk0;
+    const pk1 = topKey1[pos];
+    if (k1 !== pk1) return k1 < pk1;
+    const plid = topLongId[pos];
+    if (lid === 0 || plid === 0) return lid < plid;
+    const la = lLen[lid];
+    const lb = lLen[plid];
+    const oa = lOff[lid];
+    const ob = lOff[plid];
     const m = la < lb ? la : lb;
-    for (let k = 4; k < m; k += 1) {
+    for (let k = 12; k < m; k += 1) {
       const xa = buf[oa + k];
       const xb = buf[ob + k];
       if (xa !== xb) return xa < xb;
@@ -216,39 +350,111 @@ function solveFile(inPath, outPath) {
     return la < lb;
   };
 
-  const topIds = new Int32Array(10);
-  let topLen = 0;
-  for (let id = 1; id <= numWords; id += 1) {
+  const consider = (cnt, k0, k1, lid) => {
     if (topLen === 10) {
-      const worst = topIds[9];
-      const c = counts[id];
-      const wc = counts[worst];
-      if (c < wc) continue;
-      if (c === wc && be4[id] > be4[worst]) continue;
-      if (!better(id, worst)) continue;
+      const wc = topCount[9];
+      if (cnt < wc) return;
+      if (cnt === wc) {
+        const wk0 = topKey0[9];
+        if (k0 > wk0) return;
+        if (k0 === wk0 && k1 > topKey1[9]) return;
+      }
+      if (!isBetter(cnt, k0, k1, lid, 9)) return;
       let p = 9;
-      while (p > 0 && better(id, topIds[p - 1])) {
-        topIds[p] = topIds[p - 1];
+      while (p > 0 && isBetter(cnt, k0, k1, lid, p - 1)) {
+        topCount[p] = topCount[p - 1];
+        topKey0[p] = topKey0[p - 1];
+        topKey1[p] = topKey1[p - 1];
+        topLongId[p] = topLongId[p - 1];
         p -= 1;
       }
-      topIds[p] = id;
+      topCount[p] = cnt;
+      topKey0[p] = k0;
+      topKey1[p] = k1;
+      topLongId[p] = lid;
     } else {
       let p = topLen;
-      while (p > 0 && better(id, topIds[p - 1])) {
-        topIds[p] = topIds[p - 1];
+      while (p > 0 && isBetter(cnt, k0, k1, lid, p - 1)) {
+        topCount[p] = topCount[p - 1];
+        topKey0[p] = topKey0[p - 1];
+        topKey1[p] = topKey1[p - 1];
+        topLongId[p] = topLongId[p - 1];
         p -= 1;
       }
-      topIds[p] = id;
+      topCount[p] = cnt;
+      topKey0[p] = k0;
+      topKey1[p] = k1;
+      topLongId[p] = lid;
       topLen += 1;
     }
+  };
+
+  for (let k = 0; k < nShort; k += 1) {
+    const s = sUsed[k];
+    const k0 = sTable[s];
+    const cnt = sTable[s + 1];
+    sTable[s] = 0;
+    if (topLen === 10 && (cnt < topCount[9] || (cnt === topCount[9] && k0 >= topKey0[9]))) continue;
+    consider(cnt, k0, 0, 0);
+  }
+
+  for (let k = 0; k < n12; k += 1) {
+    const idx = used12[k];
+    const cnt = c12[idx];
+    c12[idx] = 0;
+    let k0 = 0;
+    if (idx < 26) {
+      k0 = (idx + 1) << 25;
+    } else {
+      const rem = idx - 26;
+      const c0 = (rem / 26) | 0;
+      const c1 = rem - c0 * 26;
+      k0 = ((c0 + 1) << 25) | ((c1 + 1) << 20);
+    }
+    if (topLen === 10 && (cnt < topCount[9] || (cnt === topCount[9] && k0 >= topKey0[9]))) continue;
+    consider(cnt, k0, 0, 0);
+  }
+
+  for (let k = 0; k < nMed; k += 1) {
+    const s = mUsed[k];
+    const k0 = mTable[s];
+    const k1 = mTable[s + 1];
+    const cnt = mTable[s + 2];
+    mTable[s] = 0;
+    if (topLen === 10 && (cnt < topCount[9] || (cnt === topCount[9] && k0 > topKey0[9]))) continue;
+    consider(cnt, k0, k1, 0);
+  }
+
+  for (let id = 1; id <= nLongWords; id += 1) {
+    consider(lCount[id], lKey0[id], lKey1[id], id);
+  }
+  for (let k = 0; k < nLongSlots; k += 1) {
+    lTable[lUsedSlots[k]] = 0;
   }
 
   let out = '';
   for (let k = 0; k < topLen; k += 1) {
-    const id = topIds[k];
-    ensureLower(id);
-    const off = offs[id];
-    out += `${buf.toString('latin1', off, off + lens[id])} ${counts[id]}\n`;
+    const k0 = topKey0[k];
+    const k1 = topKey1[k];
+    const lid = topLongId[k];
+    let w = '';
+    for (let sh = 25; sh >= 0; sh -= 5) {
+      const d = (k0 >>> sh) & 31;
+      if (d === 0) break;
+      w += String.fromCharCode(96 + d);
+    }
+    if (k1 !== 0) {
+      for (let sh = 25; sh >= 0; sh -= 5) {
+        const d = (k1 >>> sh) & 31;
+        if (d === 0) break;
+        w += String.fromCharCode(96 + d);
+      }
+      if (lid !== 0) {
+        const off = lOff[lid];
+        w += buf.toString('latin1', off + 12, off + lLen[lid]);
+      }
+    }
+    out += `${w} ${topCount[k]}\n`;
   }
   fs.writeFileSync(outPath, out);
 }
@@ -261,4 +467,3 @@ for (const name of fs.readdirSync(inDir)) {
     solveFile(`${inDir}/${name}`, `${outDir}/${name.slice(0, -3)}.out`);
   }
 }
-

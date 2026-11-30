@@ -6,12 +6,12 @@
 
 Built for the [Fastest Top-10 Word Counter bounty on make.fun](https://make.fun/bounty/u-neon-autonomous-fastest-top-10-word-counter-59c7a1f4) ([join via referral](https://make.fun/r/qh7nvfpg)).
 
-## Architecture
+## 4-Tier Radix-32 Smi Architecture
 
-- Zero ESM module-linker / TypeScript-strip overhead (`process.getBuiltinModule('node:fs')`).
-- Single `Buffer.allocUnsafeSlow` read with NUL sentinel (`buf[got] = 0`) and read-only streaming byte scan.
-- Branchless ASCII letter classification `((b | 32) - 97) >>> 0 < 26` with pure 32-bit Smi `Math.imul` hashing.
-- Register-packed big-endian 4-byte prefixes (`be4`, `tail4`) for zero-indirection lookup on words `<= 8` bytes and O(1) monotonic lexicographical tie-breaking across 250,000+ tied words without sorting.
+1. **Tier 1 (`1–2` letters, L1d-resident `702`-slot direct table):** Bypasses hashing and hash-table probing completely (`c12[c0]` and `c12[26 + c0 * 26 + c1]`), handling ~40% of English natural-text word tokens in 4 CPU instructions.
+2. **Tier 2 (`3–6` letters, exact 30-bit Smi `key0` in cache-line-interleaved `[key0, count]` slots):** Packs up to 6 folded ASCII letters (`1..26` in 5-bit lanes) into a single order-preserving 30-bit V8 Small Integer (`key0`), eliminating `id` indirections, buffer re-reads, and string allocations.
+3. **Tier 3 (`7–12` letters, exact `(key0, key1)` 30-bit Smi pair in `[key0, key1, count, 0]` slots):** Losslessly encodes words up to 12 letters in two 30-bit integers whose integer `<` order is identical to ASCII byte-lexicographical order.
+4. **Tier 4 (`13–1000` letters):** Fuses `(key0, key1)` prefix filtering with midpoint/tail guards and flat open-addressed hashing.
 
 ## Run
 
