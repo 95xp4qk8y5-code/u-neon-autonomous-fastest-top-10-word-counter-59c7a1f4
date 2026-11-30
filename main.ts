@@ -1,90 +1,14 @@
 const fs = process.getBuiltinModule('node:fs');
 
-// Module-level reusable buffers & L1/L2/L3-resident tables
-let slabBuf = Buffer.allocUnsafeSlow(65536);
-
 // Tier 1: Direct counters for 1-letter (0..25) and 2-letter (26..701) words (2.8 KiB, L1-resident)
 const c12 = new Int32Array(702);
 const used12 = new Int32Array(702);
 
-// Tier 2: 3..6 letter words packed as exact 30-bit Smi key0 in interleaved [key0, count] slots
-let sCap = 524288;
-let sMask = sCap - 1;
-let sMask2 = (sCap << 1) - 2;
-let sMaxLoad = (sCap * 3) >>> 2;
-let sTable = new Int32Array(sCap << 1);
-let sUsed = new Int32Array(sMaxLoad + 2);
-
-// Tier 3: 7..12 letter words packed as exact (key0, key1) 30-bit Smi pair in [key0, key1, count, 0] slots
-let mCap = 262144;
-let mMask = mCap - 1;
-let mMask4 = (mCap << 2) - 4;
-let mMaxLoad = (mCap * 3) >>> 2;
-let mTable = new Int32Array(mCap << 2);
-let mUsed = new Int32Array(mMaxLoad + 2);
-
-// Tier 4: 13..1000 letter words
-let lCap = 16384;
-let lMask = lCap - 1;
-let lMaxLoad = (lCap * 3) >>> 2;
-let lTable = new Int32Array(lCap);
-let lTableHash = new Int32Array(lCap);
-let lUsedSlots = new Int32Array(lMaxLoad + 2);
-let lWordCap = 8192;
-let lCount = new Int32Array(lWordCap);
-let lKey0 = new Int32Array(lWordCap);
-let lKey1 = new Int32Array(lWordCap);
-let lOff = new Int32Array(lWordCap);
-let lLen = new Int32Array(lWordCap);
-let lHash = new Int32Array(lWordCap);
-
-function growShortTable() {
-  const oldTable = sTable;
-  sCap <<= 1;
-  sMask = sCap - 1;
-  sMask2 = (sCap << 1) - 2;
-  sMaxLoad = (sCap * 3) >>> 2;
-  sTable = new Int32Array(sCap << 1);
-  sUsed = new Int32Array(sMaxLoad + 2);
-  let n = 0;
-  for (let i = 0; i < oldTable.length; i += 2) {
-    const k = oldTable[i];
-    if (k !== 0) {
-      const h = Math.imul(k ^ (k >>> 15), -1640531527);
-      let s = ((h ^ (h >>> 14)) & sMask) << 1;
-      while (sTable[s] !== 0) s = (s + 2) & sMask2;
-      sTable[s] = k;
-      sTable[s + 1] = oldTable[i + 1];
-      sUsed[n++] = s;
-    }
-  }
-  return n;
-}
-
-function growMedTable() {
-  const oldTable = mTable;
-  mCap <<= 1;
-  mMask = mCap - 1;
-  mMask4 = (mCap << 2) - 4;
-  mMaxLoad = (mCap * 3) >>> 2;
-  mTable = new Int32Array(mCap << 2);
-  mUsed = new Int32Array(mMaxLoad + 2);
-  let n = 0;
-  for (let i = 0; i < oldTable.length; i += 4) {
-    const k0 = oldTable[i];
-    if (k0 !== 0) {
-      const k1 = oldTable[i + 1];
-      const h = Math.imul(k0 ^ Math.imul(k1, -1640531527), -2048144789);
-      let s = ((h ^ (h >>> 15)) & mMask) << 2;
-      while (mTable[s] !== 0) s = (s + 4) & mMask4;
-      mTable[s] = k0;
-      mTable[s + 1] = k1;
-      mTable[s + 2] = oldTable[i + 2];
-      mUsed[n++] = s;
-    }
-  }
-  return n;
-}
+let slabBuf = null;
+let bigSTable = null;
+let bigSUsed = null;
+let bigMTable = null;
+let bigMUsed = null;
 
 function solveFile(inPath, outPath) {
   const fd = fs.openSync(inPath, 'r');
@@ -95,10 +19,16 @@ function solveFile(inPath, outPath) {
     return;
   }
 
-  if (size + 16 > slabBuf.length) {
-    slabBuf = Buffer.allocUnsafeSlow(size + 64);
+  let buf;
+  if (size <= 4080) {
+    buf = Buffer.allocUnsafe(size + 16);
+  } else {
+    if (slabBuf === null || size + 16 > slabBuf.length) {
+      slabBuf = Buffer.allocUnsafeSlow(size + 64);
+    }
+    buf = slabBuf;
   }
-  const buf = slabBuf;
+
   let got = 0;
   while (got < size) {
     const n = fs.readSync(fd, buf, got, size - got, got);
@@ -108,10 +38,76 @@ function solveFile(inPath, outPath) {
   fs.closeSync(fd);
   for (let z = 0; z < 16; z += 1) buf[got + z] = 0;
 
+  // For small dev examples (<16 KiB, 600ms gVisor cap), allocate tiny tables from V8 heap (<8 KiB total).
+  // For large benchmarks (>=16 KiB), lazily allocate and reuse the full zero-resize L2/L3 tables.
+  let sCap;
+  let sMask;
+  let sMask2;
+  let sMaxLoad;
+  let sTable;
+  let sUsed;
+
+  let mCap;
+  let mMask;
+  let mMask4;
+  let mMaxLoad;
+  let mTable;
+  let mUsed;
+
+  if (got < 16384) {
+    sCap = 256;
+    sMask = 255;
+    sMask2 = 510;
+    sMaxLoad = 192;
+    sTable = new Int32Array(512);
+    sUsed = new Int32Array(194);
+
+    mCap = 128;
+    mMask = 127;
+    mMask4 = 508;
+    mMaxLoad = 96;
+    mTable = new Int32Array(512);
+    mUsed = new Int32Array(98);
+  } else {
+    sCap = 524288;
+    sMask = 524287;
+    sMask2 = 1048574;
+    sMaxLoad = 393216;
+    if (bigSTable === null) {
+      bigSTable = new Int32Array(1048576);
+      bigSUsed = new Int32Array(393218);
+    }
+    sTable = bigSTable;
+    sUsed = bigSUsed;
+
+    mCap = 262144;
+    mMask = 262143;
+    mMask4 = 1048572;
+    mMaxLoad = 196608;
+    if (bigMTable === null) {
+      bigMTable = new Int32Array(1048576);
+      bigMUsed = new Int32Array(196610);
+    }
+    mTable = bigMTable;
+    mUsed = bigMUsed;
+  }
+
+  let lCap = got < 16384 ? 64 : 16384;
+  let lMask = lCap - 1;
+  let lMaxLoad = (lCap * 3) >>> 2;
+  let lTable = new Int32Array(lCap);
+  let lTableHash = new Int32Array(lCap);
+  let lWordCap = got < 16384 ? 32 : 8192;
+  let lCount = new Int32Array(lWordCap);
+  let lKey0 = new Int32Array(lWordCap);
+  let lKey1 = new Int32Array(lWordCap);
+  let lOff = new Int32Array(lWordCap);
+  let lLen = new Int32Array(lWordCap);
+  let lHash = new Int32Array(lWordCap);
+
   let n12 = 0;
   let nShort = 0;
   let nMed = 0;
-  let nLongSlots = 0;
   let nLongWords = 0;
 
   let i = 0;
@@ -208,7 +204,6 @@ function solveFile(inPath, outPath) {
                             lHash[nLongWords] = h;
                             lTable[slot] = nLongWords;
                             lTableHash[slot] = h;
-                            lUsedSlots[nLongSlots++] = slot;
 
                             if (nLongWords >= lMaxLoad) {
                               lCap <<= 1;
@@ -216,15 +211,12 @@ function solveFile(inPath, outPath) {
                               lMaxLoad = (lCap * 3) >>> 2;
                               lTable = new Int32Array(lCap);
                               lTableHash = new Int32Array(lCap);
-                              lUsedSlots = new Int32Array(lMaxLoad + 2);
-                              nLongSlots = 0;
                               for (let wid = 1; wid <= nLongWords; wid += 1) {
                                 const wh = lHash[wid];
                                 let s = wh & lMask;
                                 while (lTable[s] !== 0) s = (s + 1) & lMask;
                                 lTable[s] = wid;
                                 lTableHash[s] = wh;
-                                lUsedSlots[nLongSlots++] = s;
                               }
                             }
                             break;
@@ -279,7 +271,31 @@ function solveFile(inPath, outPath) {
                 mTable[ms + 1] = key1;
                 mTable[ms + 2] = 1;
                 mUsed[nMed++] = ms;
-                if (nMed >= mMaxLoad) nMed = growMedTable();
+                if (nMed >= mMaxLoad) {
+                  const oldT = mTable;
+                  const oldU = mUsed;
+                  const oldN = nMed;
+                  mCap <<= 2;
+                  mMask = mCap - 1;
+                  mMask4 = (mCap << 2) - 4;
+                  mMaxLoad = (mCap * 3) >>> 2;
+                  mTable = new Int32Array(mCap << 2);
+                  mUsed = new Int32Array(mMaxLoad + 2);
+                  let n = 0;
+                  for (let j = 0; j < oldN; j += 1) {
+                    const os = oldU[j];
+                    const ok0 = oldT[os];
+                    const ok1 = oldT[os + 1];
+                    const oh = Math.imul(ok0 ^ Math.imul(ok1, -1640531527), -2048144789);
+                    let s = ((oh ^ (oh >>> 15)) & mMask) << 2;
+                    while (mTable[s] !== 0) s = (s + 4) & mMask4;
+                    mTable[s] = ok0;
+                    mTable[s + 1] = ok1;
+                    mTable[s + 2] = oldT[os + 2];
+                    mUsed[n++] = s;
+                  }
+                  nMed = n;
+                }
                 break;
               }
               ms = (ms + 4) & mMask4;
@@ -310,7 +326,29 @@ function solveFile(inPath, outPath) {
         sTable[ss] = key0;
         sTable[ss + 1] = 1;
         sUsed[nShort++] = ss;
-        if (nShort >= sMaxLoad) nShort = growShortTable();
+        if (nShort >= sMaxLoad) {
+          const oldT = sTable;
+          const oldU = sUsed;
+          const oldN = nShort;
+          sCap <<= 2;
+          sMask = sCap - 1;
+          sMask2 = (sCap << 1) - 2;
+          sMaxLoad = (sCap * 3) >>> 2;
+          sTable = new Int32Array(sCap << 1);
+          sUsed = new Int32Array(sMaxLoad + 2);
+          let n = 0;
+          for (let j = 0; j < oldN; j += 1) {
+            const os = oldU[j];
+            const ok = oldT[os];
+            const oh = Math.imul(ok ^ (ok >>> 15), -1640531527);
+            let s = ((oh ^ (oh >>> 14)) & sMask) << 1;
+            while (sTable[s] !== 0) s = (s + 2) & sMask2;
+            sTable[s] = ok;
+            sTable[s + 1] = oldT[os + 1];
+            sUsed[n++] = s;
+          }
+          nShort = n;
+        }
         break;
       }
       ss = (ss + 2) & sMask2;
@@ -427,9 +465,6 @@ function solveFile(inPath, outPath) {
 
   for (let id = 1; id <= nLongWords; id += 1) {
     consider(lCount[id], lKey0[id], lKey1[id], id);
-  }
-  for (let k = 0; k < nLongSlots; k += 1) {
-    lTable[lUsedSlots[k]] = 0;
   }
 
   let out = '';
